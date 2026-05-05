@@ -1,0 +1,453 @@
+import sys
+import fitz  # PyMuPDF
+import pandas as pd
+import time
+import os
+import io
+import pytesseract
+import zipfile
+from PIL import Image, ImageEnhance
+from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
+                             QTableWidgetItem, QLabel, QPushButton, QFileDialog, QMessageBox,
+                             QCheckBox, QGroupBox, QScrollArea, QLineEdit, QProgressBar, QFrame,
+                             QDialog, QHeaderView, QListWidget, QListWidgetItem, QSplitter, QSpacerItem, QSizePolicy)
+from PyQt5.QtCore import Qt, QSize, QRect, QPoint
+from PyQt5.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QFont, QMovie
+
+
+# ==========================================================
+# ส่วนเสริมสำหรับการทำไฟล์ EXE
+# ==========================================================
+def resource_path(relative_path):
+    """ ค้นหาไฟล์ (เช่น runner.gif) ทั้งตอนรันโค้ดปกติและตอนเป็น .exe """
+    try:
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(".")
+    return os.path.join(base_path, relative_path)
+
+
+# ตั้งค่า Tesseract ให้เป็นแบบพกพา (Portable)
+exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.getcwd()
+PORTABLE_TESS = os.path.join(exe_dir, "Tesseract-OCR", "tesseract.exe")
+DEFAULT_TESS = r'C:\Users\c027233\AppData\Local\Programs\Tesseract-OCR\tesseract.exe'
+
+if os.path.exists(PORTABLE_TESS):
+    pytesseract.pytesseract.tesseract_cmd = PORTABLE_TESS
+else:
+    pytesseract.pytesseract.tesseract_cmd = DEFAULT_TESS
+
+
+# ==========================================================
+
+class ZipFileSelector(QDialog):
+    def __init__(self, zip_path, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"SELECT FILES FROM: {os.path.basename(zip_path)}")
+        self.setMinimumSize(500, 600)
+        self.zip_path = zip_path
+        self.selected_data = []
+        self.initUI()
+
+    def initUI(self):
+        self.setStyleSheet("background-color: #1a1c2c; color: #ffffff;")
+        layout = QVBoxLayout()
+        label = QLabel("Select PDF files to process:")
+        label.setStyleSheet("font-size: 16px; color: #00f5d4; font-weight: bold;")
+        layout.addWidget(label)
+        self.list_widget = QListWidget()
+        self.list_widget.setStyleSheet("""
+            QListWidget { background-color: #24263a; border: 1px solid #4a4e69; border-radius: 8px; font-size: 14px; }
+            QListWidget::item { padding: 10px; border-bottom: 1px solid #333; }
+            QListWidget::item:selected { background-color: #9b5de5; }
+        """)
+        try:
+            with zipfile.ZipFile(self.zip_path, 'r') as z:
+                for name in z.namelist():
+                    if name.lower().endswith('.pdf'):
+                        item = QListWidgetItem(name)
+                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Checked)
+                        self.list_widget.addItem(item)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not read ZIP file: {str(e)}")
+        layout.addWidget(self.list_widget)
+        btn_layout = QHBoxLayout()
+        btn_all, btn_none, btn_confirm = QPushButton("SELECT ALL"), QPushButton("CLEAR ALL"), QPushButton(
+            "✅ START PROCESS")
+        for b in [btn_all, btn_none, btn_confirm]:
+            b.setFixedHeight(40);
+            b.setStyleSheet("font-weight: bold; border-radius: 5px;")
+        btn_all.setStyleSheet("background-color: #4a4e69; color: white;")
+        btn_none.setStyleSheet("background-color: #4a4e69; color: white;")
+        btn_confirm.setStyleSheet("background-color: #00f5d4; color: #1a1c2c;")
+        btn_all.clicked.connect(lambda: self.toggle_all(Qt.Checked))
+        btn_none.clicked.connect(lambda: self.toggle_all(Qt.Unchecked))
+        btn_confirm.clicked.connect(self.collect_and_accept)
+        btn_layout.addWidget(btn_all);
+        btn_layout.addWidget(btn_none);
+        btn_layout.addWidget(btn_confirm)
+        layout.addLayout(btn_layout);
+        self.setLayout(layout)
+
+    def toggle_all(self, state):
+        for i in range(self.list_widget.count()): self.list_widget.item(i).setCheckState(state)
+
+    def collect_and_accept(self):
+        try:
+            with zipfile.ZipFile(self.zip_path, 'r') as z:
+                for i in range(self.list_widget.count()):
+                    item = self.list_widget.item(i)
+                    if item.checkState() == Qt.Checked: self.selected_data.append((item.text(), z.read(item.text())))
+        except Exception as e:
+            QMessageBox.critical(self, "Error", str(e));
+            return
+        if not self.selected_data: QMessageBox.warning(self, "Warning", "Please select file!"); return
+        self.accept()
+
+
+class AreaSelector(QDialog):
+    def __init__(self, pdf_path, field_name, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"SET AREA: {field_name.upper()}")
+        self.doc = fitz.open(pdf_path) if isinstance(pdf_path, str) else fitz.open(stream=pdf_path, filetype="pdf")
+        self.selected_rect = None;
+        self.start_point = QPoint();
+        self.is_selecting = False;
+        self.scale = 1.3
+        self.initUI()
+
+    def initUI(self):
+        self.setStyleSheet("background-color: #1a1c2c; color: #ffffff;")
+        layout = QVBoxLayout();
+        scroll = QScrollArea();
+        self.label = QLabel()
+        page = self.doc[0];
+        pix = page.get_pixmap(matrix=fitz.Matrix(self.scale, self.scale))
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
+        self.pix = QPixmap.fromImage(img);
+        self.label.setPixmap(self.pix);
+        self.label.setFixedSize(self.pix.size())
+        scroll.setWidget(self.label);
+        btn = QPushButton("✅ CONFIRM AREA")
+        btn.setStyleSheet(
+            "background-color: #00f5d4; color: #1a1c2c; font-size: 18px; height: 50px; font-weight: bold; border-radius: 12px;")
+        btn.clicked.connect(self.accept)
+        layout.addWidget(scroll);
+        layout.addWidget(btn);
+        self.setLayout(layout);
+        self.resize(1000, 750)
+
+    def mousePressEvent(self, event):
+        pos = self.label.mapFromGlobal(event.globalPos())
+        if self.label.rect().contains(pos): self.start_point = pos; self.is_selecting = True
+
+    def mouseMoveEvent(self, event):
+        if self.is_selecting:
+            curr = self.label.mapFromGlobal(event.globalPos());
+            tmp = self.pix.copy();
+            p = QPainter(tmp)
+            p.setPen(QPen(QColor("#fee440"), 3));
+            p.drawRect(QRect(self.start_point, curr));
+            p.end();
+            self.label.setPixmap(tmp)
+
+    def mouseReleaseEvent(self, event):
+        self.is_selecting = False;
+        end = self.label.mapFromGlobal(event.globalPos())
+        r = QRect(self.start_point, end).normalized()
+        self.selected_rect = (r.x() / self.scale, r.y() / self.scale, r.right() / self.scale, r.bottom() / self.scale)
+
+
+class ModernCanonExtractor(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('DATA SCIENCE AND ANALYTICS MGF2 CHT-MOLD')
+        self.setGeometry(50, 50, 1550, 900)
+        self.data_list = []
+        self.options = ["MATERIAL"]
+        self.field_rects = {opt: None for opt in self.options}
+        self.checkboxes = {}
+        self.setup_compact_style()
+        self.initUI()
+
+    def setup_compact_style(self):
+        self.setStyleSheet("""
+            QWidget { background-color: #1a1c2c; color: #ffffff; font-family: 'Segoe UI'; font-weight: bold; }
+            QGroupBox { border: 2px solid #4a4e69; border-radius: 15px; margin-top: 10px; padding: 12px; color: #00f5d4; font-size: 18px; background-color: #24263a; }
+            QPushButton { border-radius: 12px; padding: 10px; font-weight: 900; font-size: 16px; }
+            QLineEdit { background-color: #1a1c2c; border: 2px solid #fee440; border-radius: 10px; padding: 12px; color: #fee440; font-size: 18px; }
+            QTableWidget { background-color: #24263a; gridline-color: #4a4e69; color: #ffffff; border-radius: 12px; font-size: 14px; }
+            QHeaderView::section { background-color: #1a1c2c; color: #fee440; font-weight: bold; padding: 10px; font-size: 14px; border: 1px solid #4a4e69; }
+            QProgressBar { border: 2px solid #4a4e69; border-radius: 15px; text-align: center; background-color: #1a1c2c; height: 35px; font-size: 20px; color: #00f5d4; }
+            QProgressBar::chunk { background-color: #00f5d4; border-radius: 12px; }
+            QCheckBox { font-size: 16px; spacing: 10px; }
+            QCheckBox::indicator { width: 22px; height: 22px; border: 2px solid #00f5d4; border-radius: 4px; }
+            QCheckBox::indicator:checked { background-color: #00f5d4; }
+            QSplitter::handle { background-color: #4a4e69; width: 6px; margin: 2px; border-radius: 3px; }
+            QSplitter::handle:hover { background-color: #00f5d4; }
+        """)
+
+    def initUI(self):
+        main_layout = QVBoxLayout()
+        header_box = QHBoxLayout()
+        title = QLabel("DATA SCIENCE AND ANALYTICS")
+        title.setStyleSheet("font-size: 42px; color: #00f5d4; letter-spacing: 1px;")
+        self.btn_export = QPushButton(" 📁 ➡️ 📊  STEP 2: EXPORT EXCEL")
+        self.btn_export.setStyleSheet(
+            "background-color: #fee440; color: #1a1c2c; height: 65px; min-width: 380px; font-size: 20px;")
+        self.btn_export.clicked.connect(self.export_to_excel)
+        header_box.addWidget(title);
+        header_box.addStretch();
+        header_box.addWidget(self.btn_export)
+        main_layout.addLayout(header_box)
+
+        self.main_splitter = QSplitter(Qt.Horizontal)
+        left_widget = QWidget()
+        left_panel = QVBoxLayout(left_widget)
+        left_panel.setContentsMargins(0, 0, 0, 0)
+
+        add_group = QGroupBox("ADD TOPIC TO FIND")
+        add_lay = QVBoxLayout()
+        self.add_input = QLineEdit();
+        self.add_input.setPlaceholderText("TYPE HERE...")
+        btn_add = QPushButton("➕ ADD NEW TOPIC")
+        btn_add.setStyleSheet("background-color: #9b5de5; color: white; height: 50px; font-size: 20px;")
+        btn_add.clicked.connect(self.add_new_option)
+        add_lay.addWidget(self.add_input);
+        add_lay.addWidget(btn_add)
+        add_group.setLayout(add_lay)
+        left_panel.addWidget(add_group)
+
+        field_group = QGroupBox("CHOOSE TOPICS")
+        field_lay = QVBoxLayout()
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("border:none; background:transparent;")
+        self.scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        self.scroll_widget = QWidget()
+        self.scroll_lay = QVBoxLayout(self.scroll_widget)
+        self.scroll_lay.setAlignment(Qt.AlignTop)
+        self.refresh_checkbox_list()
+        self.scroll.setWidget(self.scroll_widget)
+
+        field_lay.addWidget(self.scroll)
+
+        b_lay = QHBoxLayout()
+        b_all = QPushButton("SELECT ALL");
+        b_all.setStyleSheet("background: #00f5d4; color: #1a1c2c; font-size: 14px;")
+        b_all.clicked.connect(lambda: self.toggle_all_checkboxes(True))
+        b_none = QPushButton("CLEAR ALL");
+        b_none.setStyleSheet("background: #4a4e69; color: white; font-size: 14px;")
+        b_none.clicked.connect(lambda: self.toggle_all_checkboxes(False))
+        b_lay.addWidget(b_all);
+        b_lay.addWidget(b_none)
+        field_lay.addLayout(b_lay)
+        field_group.setLayout(field_lay)
+        left_panel.addWidget(field_group)
+
+        btn_reset = QPushButton("🗑️ RESET SYSTEM")
+        btn_reset.setStyleSheet("background-color: #f15bb5; color: white; height: 50px; font-size: 16px;")
+        btn_reset.clicked.connect(self.reset_ui)
+        left_panel.addWidget(btn_reset)
+
+        right_widget = QWidget()
+        right_panel = QVBoxLayout(right_widget)
+        right_panel.setContentsMargins(0, 0, 0, 0)
+
+        scan_layout = QHBoxLayout()
+        self.btn_select = QPushButton(" 📥 🔍  STEP 1: SELECT PDF/ZIP")
+        self.btn_select.setStyleSheet(
+            "background-color: #00f5d4; color: #1a1c2c; font-size: 26px; height: 120px; border: 3px solid #ffffff;")
+        self.btn_select.clicked.connect(self.open_file_dialog)
+
+        self.runner_label = QLabel()
+        self.runner_label.setFixedSize(120, 120)
+        self.runner_label.setAlignment(Qt.AlignCenter)
+        self.runner_label.setStyleSheet("border: 8px solid #4a4e69; border-radius: 60px; background: #24263a;")
+
+        # ปรับแก้การโหลดไฟล์ gif ให้รองรับการแพ็คไฟล์
+        self.movie = QMovie(resource_path("runner.gif"))
+        if not self.movie.isValid():
+            self.runner_label.setText("🏃");
+            self.runner_label.setStyleSheet(
+                "border: 8px solid #4a4e69; border-radius: 60px; background: #24263a; font-size: 40px;")
+        else:
+            self.movie.setScaledSize(QSize(100, 100));
+            self.runner_label.setMovie(self.movie)
+
+        scan_layout.addWidget(self.btn_select, 4);
+        scan_layout.addWidget(self.runner_label, 1)
+        right_panel.addLayout(scan_layout)
+
+        self.time_label = QLabel("⏱️ TIME REMAINING: -- SEC")
+        self.time_label.setStyleSheet("font-size: 50px; color: #fee440; margin-top: 5px;")
+        self.status_label = QLabel("STATUS: READY");
+        self.status_label.setStyleSheet("color: #00f5d4; font-size: 16px;")
+        self.progress_bar = QProgressBar()
+        self.table = QTableWidget();
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+
+        right_panel.addWidget(self.time_label);
+        right_panel.addWidget(self.status_label)
+        right_panel.addWidget(self.progress_bar);
+        right_panel.addWidget(self.table)
+
+        self.main_splitter.addWidget(left_widget)
+        self.main_splitter.addWidget(right_widget)
+        self.main_splitter.setStretchFactor(0, 1)
+        self.main_splitter.setStretchFactor(1, 4)
+
+        main_layout.addWidget(self.main_splitter)
+        self.setLayout(main_layout)
+        self.update_table_headers()
+
+    def refresh_checkbox_list(self):
+        for i in reversed(range(self.scroll_lay.count())):
+            if self.scroll_lay.itemAt(i).widget(): self.scroll_lay.itemAt(i).widget().setParent(None)
+        self.checkboxes = {}
+        for opt in self.options:
+            row = QFrame();
+            row.setStyleSheet(
+                "background: #24263a; border-radius: 10px; margin-bottom: 5px; border: 1px solid #4a4e69;")
+            l = QHBoxLayout(row);
+            l.setContentsMargins(10, 5, 10, 5);
+            l.setSpacing(5)
+            cb = QCheckBox(opt.upper());
+            cb.setChecked(True);
+            self.checkboxes[opt] = cb
+            b_set = QPushButton("SET");
+            b_set.setFixedWidth(65);
+            b_set.setStyleSheet("background: #fee440; color: #1a1c2c; font-size: 12px; height: 30px;")
+            if self.field_rects.get(opt): b_set.setStyleSheet(
+                "background: #00f5d4; color: #1a1c2c; font-size: 12px; height: 30px;")
+            b_set.clicked.connect(lambda ch, n=opt, b=b_set: self.open_area_selector(n, b))
+            b_del = QPushButton("DEL");
+            b_del.setFixedWidth(65);
+            b_del.setStyleSheet("background: #f15bb5; color: white; font-size: 12px; height: 30px;")
+            b_del.clicked.connect(lambda ch, n=opt: self.remove_option(n))
+            l.addWidget(cb);
+            l.addStretch();
+            l.addWidget(b_set);
+            l.addWidget(b_del);
+            self.scroll_lay.addWidget(row)
+
+    def toggle_all_checkboxes(self, state):
+        for cb in self.checkboxes.values(): cb.setChecked(state)
+        self.update_table_headers()
+
+    def remove_option(self, name):
+        if name in self.options: self.options.remove(name); self.refresh_checkbox_list(); self.update_table_headers()
+
+    def open_area_selector(self, name, btn):
+        f, _ = QFileDialog.getOpenFileName(self, "SELECT SAMPLE", "", "PDF (*.pdf)")
+        if f:
+            sel = AreaSelector(f, name, self)
+            if sel.exec_(): self.field_rects[name] = sel.selected_rect; btn.setText("OK"); btn.setStyleSheet(
+                "background: #00f5d4;")
+
+    def add_new_option(self):
+        txt = self.add_input.text().strip().upper()
+        if txt and txt not in self.options: self.options.append(txt); self.field_rects[
+            txt] = None; self.refresh_checkbox_list(); self.update_table_headers(); self.add_input.clear()
+
+    def update_table_headers(self):
+        sel = [o.upper() for o in self.options if self.checkboxes.get(o) and self.checkboxes[o].isChecked()]
+        self.table.setColumnCount(len(sel) + 1);
+        self.table.setHorizontalHeaderLabels(["FILE NAME"] + sel)
+
+    def open_file_dialog(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "SELECT PDF/ZIP", "", "Files (*.pdf *.zip)")
+        if files:
+            all_to_process = []
+            for f in files:
+                if f.lower().endswith('.zip'):
+                    selector = ZipFileSelector(f, self);
+                    if selector.exec_(): all_to_process.extend(selector.selected_data)
+                else:
+                    all_to_process.append((f, None))
+            if all_to_process: self.process_files(all_to_process)
+
+    def get_ocr_value(self, page, rect):
+        try:
+            mat = fitz.Matrix(3, 3);
+            pix = page.get_pixmap(matrix=mat, clip=fitz.Rect(rect))
+            img = Image.open(io.BytesIO(pix.tobytes("png"))).convert('L')
+            img = ImageEnhance.Contrast(img).enhance(2.0)
+            return pytesseract.image_to_string(img, config='--psm 7').strip()
+        except:
+            return "-"
+
+    def process_files(self, file_info_list):
+        self.update_table_headers();
+        sel_opts = [o for o in self.options if self.checkboxes[o].isChecked()]
+        self.progress_bar.setMaximum(len(file_info_list))
+        if self.movie.isValid(): self.movie.start()
+        start_time = time.time()
+        for idx, (path_or_name, bytes_data) in enumerate(file_info_list):
+            fname = os.path.basename(path_or_name).upper()
+            self.status_label.setText(f"🔍 SCANNING: {idx + 1} / {len(file_info_list)}")
+            if idx > 0:
+                avg = (time.time() - start_time) / idx
+                rem = int(avg * (len(file_info_list) - idx))
+                self.time_label.setText(f"⏱️ TIME REMAINING: {rem} SEC")
+            self.progress_bar.setValue(idx + 1);
+            QApplication.processEvents()
+            try:
+                doc = fitz.open(path_or_name) if bytes_data is None else fitz.open(stream=bytes_data, filetype="pdf")
+                page = doc[0];
+                row_data = {"FILE NAME": fname}
+                for opt in sel_opts:
+                    rect = self.field_rects.get(opt);
+                    val = "-"
+                    if rect:
+                        val = page.get_text("text", clip=fitz.Rect(rect)).strip()
+                        if not val: val = self.get_ocr_value(page, rect)
+                    else:
+                        lines = [l.strip() for l in page.get_text().split('\n') if l.strip()]
+                        s_key = "NAME" if opt == "PARTS NAME" else opt
+                        for i, line in enumerate(lines):
+                            if s_key.upper() in line.upper():
+                                tmp = line.upper().replace(s_key.upper(), "").replace(":", "").strip()
+                                val = tmp if tmp else (lines[i + 1].strip() if i + 1 < len(lines) else "-")
+                                break
+                    row_data[opt] = val.upper() if val else "-"
+                self.data_list.append(row_data);
+                self.add_table_row(row_data, ["FILE NAME"] + sel_opts);
+                doc.close()
+            except:
+                pass
+        if self.movie.isValid(): self.movie.stop()
+        self.time_label.setText("⏱️ FINISHED!")
+
+    def add_table_row(self, data, headers):
+        r = self.table.rowCount();
+        self.table.insertRow(r)
+        for c, h in enumerate(headers):
+            item = QTableWidgetItem(str(data.get(h, "-")));
+            item.setTextAlignment(Qt.AlignCenter);
+            self.table.setItem(r, c, item)
+
+    def reset_ui(self):
+        reply = QMessageBox.question(self, 'Confirm Reset', 'ล้างข้อมูลทั้งหมดใช่หรือไม่?',
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self.data_list = [];
+            self.table.setRowCount(0);
+            self.progress_bar.setValue(0)
+            self.time_label.setText("⏱️ TIME REMAINING: -- SEC");
+            self.status_label.setText("STATUS: READY")
+            if self.movie.isValid(): self.movie.stop()
+
+    def export_to_excel(self):
+        if not self.data_list: return
+        p, _ = QFileDialog.getSaveFileName(self, "SAVE REPORT", "REPORT.xlsx", "Excel (*.xlsx)")
+        if p: pd.DataFrame(self.data_list).to_excel(p, index=False); QMessageBox.information(self, "DONE", "SUCCESS!")
+
+
+if __name__ == '__main__':
+    app = QApplication(sys.argv);
+    win = ModernCanonExtractor();
+    win.show();
+    sys.exit(app.exec_())
